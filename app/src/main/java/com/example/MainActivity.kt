@@ -48,6 +48,8 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -62,7 +64,8 @@ data class LyricsResult(
     val trackName: String,
     val artistName: String,
     val syncedLyrics: String?,
-    val plainLyrics: String?
+    val plainLyrics: String?,
+    val durationSec: Long? = null
 )
 
 class LyricsNotificationListener : NotificationListenerService() {
@@ -693,6 +696,7 @@ class MainActivity : ComponentActivity() {
             metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST),
             metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
             metadata?.getString(MediaMetadata.METADATA_KEY_AUTHOR),
+            metadata?.getString(MediaMetadata.METADATA_KEY_COMPOSER),
             metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
         )
         val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty()
@@ -735,24 +739,7 @@ class MainActivity : ComponentActivity() {
         val requestId = requestCounter.incrementAndGet()
 
         networkExecutor.execute {
-            var resolvedTitle = cleanTrackMetadata(trackName)
-            var resolvedArtist = cleanArtistMetadata(artistName)
-            if (resolvedArtist.isBlank() && resolvedTitle.contains(" - ")) {
-                val parts = resolvedTitle.split(" - ", limit = 2)
-                resolvedArtist = cleanArtistMetadata(parts[0])
-                resolvedTitle = cleanTrackMetadata(parts[1])
-            }
-
-            val result =
-                requestLrcLibGet(trackName, artistName, albumName, durationSec)
-                    ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", null)
-                    ?: requestLrcLibSearchByFields(resolvedTitle, resolvedArtist)
-                    ?: requestLrcLibSearch("$resolvedArtist $resolvedTitle".trim())
-                    ?: if (resolvedTitle.isNotBlank() && resolvedTitle != "$resolvedArtist $resolvedTitle".trim()) {
-                        requestLrcLibSearch(resolvedTitle)
-                    } else {
-                        null
-                    }
+            val result = findLyricsForTrackSync(trackName, artistName, albumName, durationSec)
 
             lyricsHandler.post {
                 if (requestId != requestCounter.get()) return@post
@@ -764,11 +751,63 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal fun findLyricsForTrackSync(
+        trackName: String,
+        artistName: String,
+        albumName: String,
+        durationSec: Long?
+    ): LyricsResult? {
+        var resolvedTitle = cleanTrackMetadata(trackName)
+        var resolvedArtist = cleanArtistMetadata(artistName)
+
+        if (resolvedArtist.isBlank() && resolvedTitle.contains(" - ")) {
+            val parts = resolvedTitle.split(" - ", limit = 2)
+            resolvedArtist = cleanArtistMetadata(parts[0])
+            resolvedTitle = cleanTrackMetadata(parts[1])
+        } else if (resolvedArtist.isNotBlank() && resolvedTitle.contains(" - ")) {
+            val parts = resolvedTitle.split(" - ", limit = 2)
+            if (artistMatches(resolvedArtist, parts[0])) {
+                resolvedTitle = cleanTrackMetadata(parts[1])
+            }
+        }
+
+        return requestLrcLibGet(trackName, artistName, albumName, durationSec, resolvedArtist)
+            ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", durationSec, resolvedArtist)
+            ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", null, resolvedArtist)
+            ?: requestLrcLibSearchByFields(resolvedTitle, resolvedArtist, durationSec)
+            ?: requestLrcLibSearch(
+                query = "$resolvedArtist $resolvedTitle".trim(),
+                expectedTrack = resolvedTitle,
+                expectedArtist = resolvedArtist,
+                expectedDurationSec = durationSec
+            )
+            ?: if (resolvedArtist.isBlank() && resolvedTitle.isNotBlank()) {
+                requestLrcLibSearch(
+                    query = resolvedTitle,
+                    expectedTrack = resolvedTitle,
+                    expectedArtist = "",
+                    expectedDurationSec = durationSec
+                )
+            } else {
+                null
+            }
+    }
+
     private fun fetchLyricsByQuery(query: String) {
         val requestId = requestCounter.incrementAndGet()
 
         networkExecutor.execute {
-            val result = requestLrcLibSearch(query)
+            val result = if (query.contains(" - ")) {
+                val parts = query.split(" - ", limit = 2)
+                findLyricsForTrackSync(
+                    trackName = parts[1].trim(),
+                    artistName = parts[0].trim(),
+                    albumName = "",
+                    durationSec = null
+                )
+            } else {
+                requestLrcLibSearch(query = query, rawQuery = query)
+            }
             lyricsHandler.post {
                 if (requestId != requestCounter.get()) return@post
                 if (result == null) {
@@ -911,7 +950,8 @@ class MainActivity : ComponentActivity() {
         trackName: String,
         artistName: String,
         albumName: String,
-        durationSec: Long?
+        durationSec: Long?,
+        expectedArtist: String = artistName
     ): LyricsResult? {
         if (trackName.isBlank() || artistName.isBlank()) return null
 
@@ -930,13 +970,19 @@ class MainActivity : ComponentActivity() {
 
         return try {
             val item = parseLyricsJsonObject(JSONObject(responseBody))
-            if (!item.syncedLyrics.isNullOrBlank() || !item.plainLyrics.isNullOrBlank()) item else null
+            val hasLyrics = !item.syncedLyrics.isNullOrBlank() || !item.plainLyrics.isNullOrBlank()
+            val matchesAuthor = expectedArtist.isBlank() || artistMatches(expectedArtist, item.artistName)
+            if (hasLyrics && matchesAuthor) item else null
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun requestLrcLibSearchByFields(trackName: String, artistName: String): LyricsResult? {
+    private fun requestLrcLibSearchByFields(
+        trackName: String,
+        artistName: String,
+        durationSec: Long? = null
+    ): LyricsResult? {
         if (trackName.isBlank()) return null
 
         val params = mutableListOf<String>()
@@ -947,33 +993,59 @@ class MainActivity : ComponentActivity() {
 
         val responseBody = executeHttpGet("$LRCLIB_BASE_URL/api/search?${params.joinToString("&")}")
             ?: return null
-        return selectBestSearchResult(responseBody)
+        return selectBestSearchResult(
+            responseBody = responseBody,
+            expectedTrack = trackName,
+            expectedArtist = artistName,
+            expectedDurationSec = durationSec
+        )
     }
 
-    internal fun requestLrcLibSearch(query: String): LyricsResult? {
+    internal fun requestLrcLibSearch(
+        query: String,
+        expectedTrack: String = "",
+        expectedArtist: String = "",
+        expectedDurationSec: Long? = null,
+        rawQuery: String = query
+    ): LyricsResult? {
         if (query.isBlank()) return null
 
         val responseBody = executeHttpGet("$LRCLIB_BASE_URL/api/search?q=${urlEncode(query)}")
             ?: return null
-        return selectBestSearchResult(responseBody)
+        return selectBestSearchResult(
+            responseBody = responseBody,
+            expectedTrack = expectedTrack,
+            expectedArtist = expectedArtist,
+            expectedDurationSec = expectedDurationSec,
+            rawQuery = rawQuery
+        )
     }
 
-    private fun selectBestSearchResult(responseBody: String): LyricsResult? {
+    internal fun selectBestSearchResult(
+        responseBody: String,
+        expectedTrack: String = "",
+        expectedArtist: String = "",
+        expectedDurationSec: Long? = null,
+        rawQuery: String = ""
+    ): LyricsResult? {
         return try {
             val array = JSONArray(responseBody)
             if (array.length() == 0) return null
 
-            var plainFallback: LyricsResult? = null
+            val candidates = mutableListOf<LyricsResult>()
             for (index in 0 until array.length()) {
                 val item = parseLyricsJsonObject(array.getJSONObject(index))
-                if (!item.syncedLyrics.isNullOrBlank()) {
-                    return item
-                }
-                if (plainFallback == null && !item.plainLyrics.isNullOrBlank()) {
-                    plainFallback = item
+                if (!item.syncedLyrics.isNullOrBlank() || !item.plainLyrics.isNullOrBlank()) {
+                    candidates.add(item)
                 }
             }
-            plainFallback
+            pickBestLyricsCandidate(
+                candidates = candidates,
+                expectedTrack = expectedTrack,
+                expectedArtist = expectedArtist,
+                expectedDurationSec = expectedDurationSec,
+                rawQuery = rawQuery
+            )
         } catch (_: Exception) {
             null
         }
@@ -982,11 +1054,18 @@ class MainActivity : ComponentActivity() {
     private fun parseLyricsJsonObject(json: JSONObject): LyricsResult {
         val synced = if (json.isNull("syncedLyrics")) null else json.optString("syncedLyrics")
         val plain = if (json.isNull("plainLyrics")) null else json.optString("plainLyrics")
+        val durationSec = if (json.isNull("duration")) {
+            null
+        } else {
+            val rawDuration = json.optDouble("duration", -1.0)
+            if (rawDuration > 0.0) rawDuration.toLong() else null
+        }
         return LyricsResult(
             trackName = json.optString("trackName", ""),
             artistName = json.optString("artistName", ""),
             syncedLyrics = synced?.takeIf { it.isNotBlank() },
-            plainLyrics = plain?.takeIf { it.isNotBlank() }
+            plainLyrics = plain?.takeIf { it.isNotBlank() },
+            durationSec = durationSec
         )
     }
 
@@ -1062,8 +1141,131 @@ class MainActivity : ComponentActivity() {
         internal fun cleanArtistMetadata(rawArtist: String): String {
             var cleaned = rawArtist.trim()
             cleaned = TOPIC_SUFFIX_REGEX.replace(cleaned, "")
+            cleaned = cleaned.replace(Regex("\\s*Official$", RegexOption.IGNORE_CASE), "")
             cleaned = cleaned.replace(Regex("VEVO$", RegexOption.IGNORE_CASE), "")
             return cleaned.replace(Regex("\\s+"), " ").trim().ifEmpty { rawArtist.trim() }
+        }
+
+        internal fun normalizeForMatch(value: String): String {
+            val decomposed = Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            val withoutAccents = decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            return withoutAccents
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        private fun splitArtistSegments(artist: String): List<String> {
+            return artist
+                .split(Regex("[,;&/]|\\s+(?:feat\\.?|ft\\.?|featuring|and|with|x)\\s+", RegexOption.IGNORE_CASE))
+                .map { normalizeForMatch(it) }
+                .filter { it.isNotBlank() }
+        }
+
+        private fun significantTokens(normalized: String): Set<String> {
+            return normalized
+                .split(" ")
+                .filter { it.length >= 2 && it != "the" }
+                .toSet()
+        }
+
+        internal fun artistMatches(expectedArtist: String, candidateArtist: String): Boolean {
+            val expNorm = normalizeForMatch(cleanArtistMetadata(expectedArtist))
+            val candNorm = normalizeForMatch(cleanArtistMetadata(candidateArtist))
+            if (expNorm.isBlank() || candNorm.isBlank()) return false
+            if (expNorm == candNorm) return true
+
+            val expSegments = splitArtistSegments(cleanArtistMetadata(expectedArtist))
+            val candSegments = splitArtistSegments(cleanArtistMetadata(candidateArtist))
+
+            for (expSeg in expSegments) {
+                for (candSeg in candSegments) {
+                    if (expSeg == candSeg) return true
+                    val expTokens = significantTokens(expSeg)
+                    val candTokens = significantTokens(candSeg)
+                    if (expTokens.isNotEmpty() && candTokens.isNotEmpty()) {
+                        if (candTokens.containsAll(expTokens) || expTokens.containsAll(candTokens)) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        internal fun pickBestLyricsCandidate(
+            candidates: List<LyricsResult>,
+            expectedTrack: String = "",
+            expectedArtist: String = "",
+            expectedDurationSec: Long? = null,
+            rawQuery: String = ""
+        ): LyricsResult? {
+            if (candidates.isEmpty()) return null
+
+            val normExpectedArtist = normalizeForMatch(cleanArtistMetadata(expectedArtist))
+            val normExpectedTrack = normalizeForMatch(cleanTrackMetadata(expectedTrack))
+            val queryTokens = significantTokens(normalizeForMatch(rawQuery))
+
+            var bestItem: LyricsResult? = null
+            var bestScore = Int.MIN_VALUE
+
+            for (candidate in candidates) {
+                val hasSynced = !candidate.syncedLyrics.isNullOrBlank()
+                val hasPlain = !candidate.plainLyrics.isNullOrBlank()
+                if (!hasSynced && !hasPlain) continue
+
+                val candArtistNorm = normalizeForMatch(cleanArtistMetadata(candidate.artistName))
+                val candTrackNorm = normalizeForMatch(cleanTrackMetadata(candidate.trackName))
+
+                // Strict author filter: when artist is known, never return a different artist's song
+                if (normExpectedArtist.isNotBlank() && !artistMatches(expectedArtist, candidate.artistName)) {
+                    continue
+                }
+
+                var score = if (hasSynced) 100 else 20
+
+                if (normExpectedArtist.isNotBlank()) {
+                    score += if (candArtistNorm == normExpectedArtist) 60 else 35
+                }
+
+                if (normExpectedTrack.isNotBlank()) {
+                    score += when {
+                        candTrackNorm == normExpectedTrack -> 50
+                        candTrackNorm.contains(normExpectedTrack) || normExpectedTrack.contains(candTrackNorm) -> 25
+                        else -> -15
+                    }
+                }
+
+                if (expectedDurationSec != null && expectedDurationSec > 0L && candidate.durationSec != null) {
+                    val diff = kotlin.math.abs(candidate.durationSec - expectedDurationSec)
+                    score += when {
+                        diff <= 3L -> 35
+                        diff <= 8L -> 15
+                        diff > 25L -> -25
+                        else -> 0
+                    }
+                }
+
+                // For free-text manual search, reward candidates matching both artist & track query tokens
+                if (normExpectedArtist.isBlank() && queryTokens.isNotEmpty()) {
+                    val artistTokens = significantTokens(candArtistNorm)
+                    val trackTokens = significantTokens(candTrackNorm)
+                    val matchedArtistCount = artistTokens.count { it in queryTokens }
+                    val matchedTrackCount = trackTokens.count { it in queryTokens }
+                    score += matchedArtistCount * 35
+                    score += matchedTrackCount * 20
+                    if (artistTokens.isNotEmpty() && matchedArtistCount == artistTokens.size) {
+                        score += 40
+                    }
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestItem = candidate
+                }
+            }
+
+            return bestItem
         }
 
         internal fun parseLrc(lrcContent: String): List<LyricLine> {

@@ -165,4 +165,47 @@ class LiveLyricsTest {
         shadowOf(Looper.getMainLooper()).idleFor(deltaMs, TimeUnit.MILLISECONDS)
         assertEquals(parsed[firstNonBlankIdx + 1].text, lyricsView.text.toString())
     }
+
+    @Test
+    fun `pickBestLyricsCandidate disambiguates same title by different artists and rejects wrong artist`() {
+        val candidates = listOf(
+            LyricsResult("Hello", "Adele", "[00:05.00] Hello, it's me", null, 295L),
+            LyricsResult("Hello", "Lionel Richie", "[00:10.00] I've been alone with you", null, 248L)
+        )
+
+        val pickedLionel = MainActivity.pickBestLyricsCandidate(
+            candidates = candidates,
+            expectedTrack = "Hello",
+            expectedArtist = "Lionel Richie"
+        )
+        assertEquals("Lionel Richie", pickedLionel?.artistName)
+
+        val pickedAdele = MainActivity.pickBestLyricsCandidate(
+            candidates = candidates,
+            expectedTrack = "Hello",
+            expectedArtist = "Adele"
+        )
+        assertEquals("Adele", pickedAdele?.artistName)
+
+        // Unknown/different artist must be rejected instead of showing wrong lyrics
+        val rejected = MainActivity.pickBestLyricsCandidate(
+            candidates = candidates,
+            expectedTrack = "Hello",
+            expectedArtist = "Martin Solveig"
+        )
+        assertEquals(null, rejected)
+    }
+
+    @Test
+    fun `live LRCLIB lookup distinguishes Hello by Adele vs Lionel Richie`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        val adele = activity.findLyricsForTrackSync("Hello", "Adele", "", null)
+        val lionel = activity.findLyricsForTrackSync("Hello", "Lionel Richie", "", null)
+
+        assertTrue(adele != null && MainActivity.artistMatches("Adele", adele.artistName))
+        assertTrue(lionel != null && MainActivity.artistMatches("Lionel Richie", lionel.artistName))
+        assertTrue(adele!!.syncedLyrics != lionel!!.syncedLyrics)
+    }
 }
