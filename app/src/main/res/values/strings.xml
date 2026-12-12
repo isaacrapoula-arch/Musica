@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Live Lyrics</string>
+    <string name="notification_service_label">Live Lyrics Media Sync</string>
+    <string name="permission_banner_hint">Ative o acesso às notificações para sincronizar automaticamente a música em reprodução</string>
+    <string name="permission_button_label">Ativar acesso</string>
+    <string name="search_hint">Pesquisar música (ex: Coldplay Yellow)</string>
+    <string name="search_button_label">Buscar</string>
+    <string name="play_pause_content_desc">Reproduzir ou pausar sincronização</string>
+    <string name="lyrics_content_desc">Letra da música sincronizada</string>
+    <string name="toggle_controls_hint">Prima OK no comando ou toque no ecrã para mostrar/ocultar controlos</string>
+</resources>

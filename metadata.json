@@ -1,0 +1,6 @@
+{
+  "name": "Live Lyrics",
+  "description": "Real-time synchronized LRC lyrics display on an OLED black screen with plain lyrics fallback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
