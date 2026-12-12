@@ -1,0 +1,168 @@
+package com.example
+
+import android.view.KeyEvent
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import android.os.Looper
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class LiveLyricsTest {
+
+    @Test
+    fun `parseLrc parses mm_ss_xx timestamps and sorts lines`() {
+        val sample = """
+            [00:34.12] Look at the stars
+            [00:36.85] Look how they shine for you
+            [00:10.50][01:02.00] Repeated chorus
+        """.trimIndent()
+
+        val lines = MainActivity.parseLrc(sample)
+        assertEquals(4, lines.size)
+        assertEquals(10_500L, lines[0].timeMs)
+        assertEquals("Repeated chorus", lines[0].text)
+        assertEquals(34_120L, lines[1].timeMs)
+        assertEquals("Look at the stars", lines[1].text)
+        assertEquals(36_850L, lines[2].timeMs)
+        assertEquals("Look how they shine for you", lines[2].text)
+        assertEquals(62_000L, lines[3].timeMs)
+        assertEquals("Repeated chorus", lines[3].text)
+    }
+
+    @Test
+    fun `clean metadata removes YouTube and Spotify noise`() {
+        assertEquals("Yellow", MainActivity.cleanTrackMetadata("Yellow (Official Video)"))
+        assertEquals("Fix You", MainActivity.cleanTrackMetadata("Fix You [Remastered 2020]"))
+        assertEquals("Coldplay", MainActivity.cleanArtistMetadata("Coldplay - Topic"))
+        assertEquals("Coldplay", MainActivity.cleanArtistMetadata("ColdplayVEVO"))
+    }
+
+    @Test
+    fun `synced lyrics appear immediately and update in real time with Handler`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+        val overlay = activity.findViewById<LinearLayout>(R.id.controlsOverlay)
+
+        // Simulate manual search mode so playback starts at first lyric line
+        val searchInput = activity.findViewById<android.widget.EditText>(R.id.searchInput)
+        searchInput.setText("Coldplay Yellow")
+        val isManualField = MainActivity::class.java.getDeclaredField("isManualMode")
+        isManualField.isAccessible = true
+        isManualField.setBoolean(activity, true)
+
+        val lrc = """
+            [00:34.00] Look at the stars
+            [00:36.00] Look how they shine for you
+        """.trimIndent()
+
+        activity.applyLyricsResult(
+            LyricsResult(
+                trackName = "Yellow",
+                artistName = "Coldplay",
+                syncedLyrics = lrc,
+                plainLyrics = "Fallback text"
+            )
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("Look at the stars", lyricsView.text.toString())
+        assertEquals(View.GONE, overlay.visibility)
+
+        // Advance clock by 2.2 seconds and verify Handler advances to line 2
+        shadowOf(Looper.getMainLooper()).idleFor(2200, TimeUnit.MILLISECONDS)
+        assertEquals("Look how they shine for you", lyricsView.text.toString())
+    }
+
+    @Test
+    fun `plainLyrics fallback displays plain text when syncedLyrics is null`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+
+        activity.applyLyricsResult(
+            LyricsResult(
+                trackName = "Song",
+                artistName = "Artist",
+                syncedLyrics = null,
+                plainLyrics = "Line 1\nLine 2"
+            )
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("Line 1\nLine 2", lyricsView.text.toString())
+    }
+
+    @Test
+    fun `screen turns completely black when no lyrics are found`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+        val overlay = activity.findViewById<LinearLayout>(R.id.controlsOverlay)
+
+        activity.applyLyricsResult(null)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("", lyricsView.text.toString())
+        assertEquals(View.GONE, overlay.visibility)
+    }
+
+    @Test
+    fun `TV remote DPAD_CENTER opens hidden overlay and BACK closes it`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val overlay = activity.findViewById<LinearLayout>(R.id.controlsOverlay)
+
+        activity.applyLyricsResult(null)
+        assertEquals(View.GONE, overlay.visibility)
+
+        val handledOpen = activity.onKeyDown(
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER)
+        )
+        assertTrue(handledOpen)
+        assertEquals(View.VISIBLE, overlay.visibility)
+
+        val handledBack = activity.onKeyDown(
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)
+        )
+        assertTrue(handledBack)
+        assertEquals(View.GONE, overlay.visibility)
+    }
+
+    @Test
+    fun `live LRCLIB API search returns synced lyrics and advances across lines`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+        val result = activity.requestLrcLibSearch("Coldplay Yellow")
+        assertTrue(result != null && !result.syncedLyrics.isNullOrBlank())
+
+        val parsed = MainActivity.parseLrc(result!!.syncedLyrics!!)
+        assertTrue(parsed.size > 5)
+
+        val isManualField = MainActivity::class.java.getDeclaredField("isManualMode")
+        isManualField.isAccessible = true
+        isManualField.setBoolean(activity, true)
+
+        activity.applyLyricsResult(result)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(parsed.first { it.text.isNotBlank() }.text, lyricsView.text.toString())
+
+        val firstNonBlankIdx = parsed.indexOfFirst { it.text.isNotBlank() }
+        val deltaMs = parsed[firstNonBlankIdx + 1].timeMs - parsed[firstNonBlankIdx].timeMs + 250L
+        shadowOf(Looper.getMainLooper()).idleFor(deltaMs, TimeUnit.MILLISECONDS)
+        assertEquals(parsed[firstNonBlankIdx + 1].text, lyricsView.text.toString())
+    }
+}
