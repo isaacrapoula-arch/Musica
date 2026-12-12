@@ -3,8 +3,6 @@
     <string name="notification_service_label">Live Lyrics Media Sync</string>
     <string name="permission_banner_hint">Ative o acesso às notificações para sincronizar automaticamente a música em reprodução</string>
     <string name="permission_button_label">Ativar acesso</string>
-    <string name="mic_permission_hint">Ative o microfone para a app ouvir a letra e alinhar o ritmo sozinha</string>
-    <string name="mic_permission_button_label">Ativar ouvido</string>
     <string name="search_hint">Pesquisar música (vazio = testar Coldplay Yellow)</string>
     <string name="search_button_label">Buscar</string>
     <string name="play_pause_content_desc">Reproduzir ou pausar sincronização</string>
