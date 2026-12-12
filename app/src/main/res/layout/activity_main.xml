@@ -57,7 +57,7 @@
             android:id="@+id/permissionBanner"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="14dp"
+            android:layout_marginBottom="12dp"
             android:clipChildren="false"
             android:clipToPadding="false"
             android:gravity="center_vertical"
@@ -83,13 +83,53 @@
                 android:foreground="?android:attr/selectableItemBackground"
                 android:minWidth="48dp"
                 android:minHeight="48dp"
-                android:nextFocusDown="@+id/searchInput"
+                android:nextFocusDown="@+id/btnGrantMic"
                 android:paddingStart="20dp"
                 android:paddingEnd="20dp"
                 android:text="@string/permission_button_label"
                 android:textAllCaps="false"
                 android:textColor="#000000"
                 android:textSize="15sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/micPermissionBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/micHintText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="16dp"
+                android:layout_weight="1"
+                android:text="@string/mic_permission_hint"
+                android:textColor="#C4C9D4"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnGrantMic"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:focusable="true"
+                android:focusableInTouchMode="false"
+                android:foreground="?android:attr/selectableItemBackground"
+                android:minWidth="48dp"
+                android:minHeight="48dp"
+                android:nextFocusDown="@+id/searchInput"
+                android:nextFocusUp="@+id/btnGrantPermission"
+                android:paddingStart="18dp"
+                android:paddingEnd="18dp"
+                android:text="@string/mic_permission_button_label"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
         </LinearLayout>
 
         <LinearLayout
@@ -114,7 +154,7 @@
                 android:inputType="text"
                 android:maxLines="1"
                 android:nextFocusRight="@+id/btnSearch"
-                android:nextFocusUp="@+id/btnGrantPermission"
+                android:nextFocusUp="@+id/btnGrantMic"
                 android:paddingStart="16dp"
                 android:paddingEnd="16dp"
                 android:textColor="#FFFFFF"
@@ -132,7 +172,7 @@
                 android:minHeight="48dp"
                 android:nextFocusLeft="@+id/searchInput"
                 android:nextFocusRight="@+id/btnPlayPause"
-                android:nextFocusUp="@+id/btnGrantPermission"
+                android:nextFocusUp="@+id/btnGrantMic"
                 android:paddingStart="20dp"
                 android:paddingEnd="20dp"
                 android:text="@string/search_button_label"
@@ -152,7 +192,7 @@
                 android:minWidth="48dp"
                 android:minHeight="48dp"
                 android:nextFocusLeft="@+id/btnSearch"
-                android:nextFocusUp="@+id/btnGrantPermission"
+                android:nextFocusUp="@+id/btnGrantMic"
                 android:text="▶"
                 android:textColor="#FFFFFF"
                 android:textSize="18sp"

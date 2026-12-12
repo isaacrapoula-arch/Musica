@@ -85,22 +85,57 @@ class LiveLyricsTest {
     }
 
     @Test
-    fun `plainLyrics fallback displays plain text when syncedLyrics is null`() {
+    fun `web or plain lyrics automatically sync line by line to music rhythm with Handler`() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+
+        val isManualField = MainActivity::class.java.getDeclaredField("isManualMode")
+        isManualField.isAccessible = true
+        isManualField.setBoolean(activity, true)
+
+        val plain = """
+            [Verse 1]
+            First sung line here
+            Second sung line here
+            Third sung line here
+        """.trimIndent()
+
+        val synthesized = MainActivity.synthesizeRhythmSyncedLines(plain, 30_000L)
+        assertEquals(3, synthesized.size)
+        assertTrue(synthesized[0].timeMs < synthesized[1].timeMs)
+        assertTrue(synthesized[1].timeMs < synthesized[2].timeMs)
 
         activity.applyLyricsResult(
             LyricsResult(
                 trackName = "Song",
                 artistName = "Artist",
                 syncedLyrics = null,
-                plainLyrics = "Line 1\nLine 2"
+                plainLyrics = plain,
+                durationSec = 30L,
+                sourceTag = "Web"
             )
         )
         shadowOf(Looper.getMainLooper()).idle()
 
-        assertEquals("Line 1\nLine 2", lyricsView.text.toString())
+        assertEquals("First sung line here", lyricsView.text.toString())
+
+        val stepMs = (synthesized[1].timeMs - synthesized[0].timeMs) + 300L
+        shadowOf(Looper.getMainLooper()).idleFor(stepMs, TimeUnit.MILLISECONDS)
+        assertEquals("Second sung line here", lyricsView.text.toString())
+    }
+
+    @Test
+    fun `live Web fallback fetches lyrics from Lyrics_ovh and synthesizes rhythm timing`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        val webLyrics = activity.requestLyricsOvh("Coldplay", "Yellow", 269L)
+        assertTrue(webLyrics != null && !webLyrics.plainLyrics.isNullOrBlank())
+
+        val rhythmLines = MainActivity.synthesizeRhythmSyncedLines(webLyrics!!.plainLyrics!!, 269_000L)
+        assertTrue(rhythmLines.size > 10)
+        assertTrue(rhythmLines.last().timeMs < 269_000L)
     }
 
     @Test
@@ -208,4 +243,106 @@ class LiveLyricsTest {
         assertTrue(lionel != null && MainActivity.artistMatches("Lionel Richie", lionel.artistName))
         assertTrue(adele!!.syncedLyrics != lionel!!.syncedLyrics)
     }
+
+    @Test
+    fun `matchHeardLyricsToLine matches accented phrases rejects noise and picks nearest chorus`() {
+        val lines = listOf(
+            LyricLine(10_000L, "Look at the stars"),
+            LyricLine(18_000L, "Look how they shine for you"),
+            LyricLine(40_000L, "Não posso ficar mais um minuto com você"),
+            LyricLine(95_000L, "Look how they shine for you")
+        )
+
+        // Partial English phrase near start
+        assertEquals(
+            1,
+            MainActivity.matchHeardLyricsToLine(
+                heardPhrases = listOf("look how they shine"),
+                lines = lines,
+                currentPosMs = 15_000L
+            )
+        )
+
+        // Accent-insensitive Portuguese phrase
+        assertEquals(
+            2,
+            MainActivity.matchHeardLyricsToLine(
+                heardPhrases = listOf("nao posso ficar mais um minuto"),
+                lines = lines,
+                currentPosMs = 38_000L
+            )
+        )
+
+        // Repeated chorus near 95s locks onto index 3 rather than jumping back to index 1
+        assertEquals(
+            3,
+            MainActivity.matchHeardLyricsToLine(
+                heardPhrases = listOf("look how they shine for you"),
+                lines = lines,
+                currentPosMs = 90_000L
+            )
+        )
+
+        // Short filler / unrelated background noise must be ignored
+        assertEquals(
+            -1,
+            MainActivity.matchHeardLyricsToLine(
+                heardPhrases = listOf("hey", "completely unrelated conversation"),
+                lines = lines,
+                currentPosMs = 15_000L
+            )
+        )
+    }
+
+    @Test
+    fun `autonomous audio listening snaps to heard lyric and calibrates rhythm tempo`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val lyricsView = activity.findViewById<TextView>(R.id.lyricsTextView)
+
+        val isManualField = MainActivity::class.java.getDeclaredField("isManualMode")
+        isManualField.isAccessible = true
+        isManualField.setBoolean(activity, true)
+
+        val plain = """
+            Opening verse begins right now
+            Second verse follows along smoothly
+            Chorus explodes with bright energy
+            Bridge slows down for a moment
+            Final chorus sings loud and clear
+        """.trimIndent()
+
+        activity.applyLyricsResult(
+            LyricsResult(
+                trackName = "Test Track",
+                artistName = "Test Artist",
+                syncedLyrics = null,
+                plainLyrics = plain,
+                durationSec = 60L,
+                sourceTag = "Web"
+            )
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // Initially displays line 1
+        assertEquals("Opening verse begins right now", lyricsView.text.toString())
+
+        // Microphone hears the chorus (line 3) ahead of schedule -> must snap immediately!
+        activity.handleHeardVocalPhrases(listOf("chorus explodes with bright energy"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Chorus explodes with bright energy", lyricsView.text.toString())
+
+        // Advance playback by 6 seconds while the song reaches the final chorus faster than estimated
+        shadowOf(Looper.getMainLooper()).idleFor(6_000L, TimeUnit.MILLISECONDS)
+        activity.handleHeardVocalPhrases(listOf("final chorus sings loud and clear"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Final chorus sings loud and clear", lyricsView.text.toString())
+
+        // Verify tempo rate autonomously calibrated above 1.0
+        val rhythmRateField = MainActivity::class.java.getDeclaredField("rhythmRate")
+        rhythmRateField.isAccessible = true
+        val calibratedRate = rhythmRateField.getDouble(activity)
+        assertTrue("Expected calibrated rhythmRate > 1.0 but was $calibratedRate", calibratedRate > 1.0)
+    }
 }
+

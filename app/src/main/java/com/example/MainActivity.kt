@@ -1,10 +1,12 @@
 package com.example
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -21,6 +23,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -37,6 +42,8 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -65,7 +72,8 @@ data class LyricsResult(
     val artistName: String,
     val syncedLyrics: String?,
     val plainLyrics: String?,
-    val durationSec: Long? = null
+    val durationSec: Long? = null,
+    val sourceTag: String = "LRCLIB"
 )
 
 class LyricsNotificationListener : NotificationListenerService() {
@@ -142,6 +150,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var controlsOverlay: LinearLayout
     private lateinit var permissionBanner: LinearLayout
     private lateinit var btnGrantPermission: Button
+    private lateinit var micPermissionBanner: LinearLayout
+    private lateinit var btnGrantMic: Button
     private lateinit var searchInput: EditText
     private lateinit var btnSearch: Button
     private lateinit var btnPlayPause: Button
@@ -151,6 +161,15 @@ class MainActivity : ComponentActivity() {
     private val networkExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val requestCounter = AtomicInteger(0)
 
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        updatePermissionBannerState()
+        if (granted && isSyncedMode && syncedLines.isNotEmpty()) {
+            startAutonomousAudioListening()
+        }
+    }
+
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
     private var lastTrackKey: String? = null
@@ -159,6 +178,17 @@ class MainActivity : ComponentActivity() {
     private var syncedLines: List<LyricLine> = emptyList()
     private var lastDisplayedLineIndex: Int = Int.MIN_VALUE
     private var isSyncedMode: Boolean = false
+    private var isEstimatedRhythmMode: Boolean = false
+
+    // Autonomous audio-driven rhythm alignment state
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isAudioListeningActive: Boolean = false
+    private var syncOffsetMs: Long = 0L
+    private var rhythmRate: Double = 1.0
+    private var rhythmRateOriginRawMs: Long = 0L
+    private var lastHeardAnchorRawMs: Long = -1L
+    private var lastHeardAnchorLineTimeMs: Long = -1L
+    private var lastAutoLockRealtimeMs: Long = 0L
 
     // Fallback playback clock when a media player omits position/timestamp
     private var unknownPositionAnchorMs: Long = 0L
@@ -173,7 +203,7 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             if (!isSyncedMode || syncedLines.isEmpty()) return
 
-            val currentPosMs = resolveCurrentPlaybackPositionMs()
+            val currentPosMs = computeEffectivePlaybackPositionMs()
             val activeIndex = findActiveLyricIndex(syncedLines, currentPosMs)
 
             if (activeIndex != lastDisplayedLineIndex) {
@@ -191,10 +221,17 @@ class MainActivity : ComponentActivity() {
             }
 
             if (controlsOverlay.visibility == View.VISIBLE && lastLoadedTrackLabel.isNotEmpty()) {
-                trackStatusText.text = "$lastLoadedTrackLabel  •  ${formatTimeMs(currentPosMs)}"
+                val listeningTag = if (isAudioListeningActive) "  •  A ouvir" else ""
+                trackStatusText.text = "$lastLoadedTrackLabel  •  ${formatTimeMs(currentPosMs)}$listeningTag"
             }
 
             lyricsHandler.postDelayed(this, SYNC_INTERVAL_MS)
+        }
+    }
+
+    private val restartRecognizerRunnable = Runnable {
+        if (shouldListenToAudio()) {
+            beginSpeechRecognitionSession()
         }
     }
 
@@ -228,8 +265,19 @@ class MainActivity : ComponentActivity() {
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
             if (isManualMode) return
-            if (state?.state == PlaybackState.STATE_PLAYING && unknownPositionAnchorMs == 0L) {
-                unknownPositionAnchorMs = SystemClock.elapsedRealtime()
+            when (state?.state) {
+                PlaybackState.STATE_PLAYING -> {
+                    if (unknownPositionAnchorMs == 0L) {
+                        unknownPositionAnchorMs = SystemClock.elapsedRealtime()
+                    }
+                    if (shouldListenToAudio()) {
+                        startAutonomousAudioListening()
+                    }
+                }
+                PlaybackState.STATE_PAUSED,
+                PlaybackState.STATE_STOPPED -> {
+                    stopAutonomousAudioListening()
+                }
             }
             if (isSyncedMode && syncedLines.isNotEmpty()) {
                 lyricsHandler.removeCallbacks(syncRunnable)
@@ -280,12 +328,16 @@ class MainActivity : ComponentActivity() {
         if (isSyncedMode && syncedLines.isNotEmpty()) {
             lyricsHandler.removeCallbacks(syncRunnable)
             lyricsHandler.post(syncRunnable)
+            if (shouldListenToAudio()) {
+                startAutonomousAudioListening()
+            }
         }
     }
 
     override fun onPause() {
         super.onPause()
         LyricsNotificationListener.onNotificationsUpdated = null
+        stopAutonomousAudioListening()
         stopMediaSessionTracking()
         lyricsHandler.removeCallbacks(syncRunnable)
         lyricsHandler.removeCallbacks(sessionPollRunnable)
@@ -295,6 +347,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         LyricsNotificationListener.onNotificationsUpdated = null
+        stopAutonomousAudioListening()
         stopMediaSessionTracking()
         lyricsHandler.removeCallbacksAndMessages(null)
         networkExecutor.shutdownNow()
@@ -310,6 +363,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val focused = currentFocus
                 val isOverlayControlFocused = focused == btnGrantPermission ||
+                    focused == btnGrantMic ||
                     focused == searchInput ||
                     focused == btnSearch ||
                     focused == btnPlayPause
@@ -358,6 +412,8 @@ class MainActivity : ComponentActivity() {
         controlsOverlay = findViewById(R.id.controlsOverlay)
         permissionBanner = findViewById(R.id.permissionBanner)
         btnGrantPermission = findViewById(R.id.btnGrantPermission)
+        micPermissionBanner = findViewById(R.id.micPermissionBanner)
+        btnGrantMic = findViewById(R.id.btnGrantMic)
         searchInput = findViewById(R.id.searchInput)
         btnSearch = findViewById(R.id.btnSearch)
         btnPlayPause = findViewById(R.id.btnPlayPause)
@@ -395,6 +451,13 @@ class MainActivity : ComponentActivity() {
             view = btnGrantPermission,
             normalFillColor = Color.parseColor("#E8ECF2"),
             focusedFillColor = Color.WHITE,
+            focusedStrokeColor = Color.parseColor("#00E5FF"),
+            scaleOnFocus = 1.07f
+        )
+        applyFocusStyle(
+            view = btnGrantMic,
+            normalFillColor = Color.parseColor("#252A34"),
+            focusedFillColor = Color.parseColor("#353D4D"),
             focusedStrokeColor = Color.parseColor("#00E5FF"),
             scaleOnFocus = 1.07f
         )
@@ -480,6 +543,10 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
 
+        btnGrantMic.setOnClickListener {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
         btnSearch.setOnClickListener {
             triggerManualSearch()
         }
@@ -499,12 +566,16 @@ class MainActivity : ComponentActivity() {
                 manualBasePositionMs = resolveCurrentPlaybackPositionMs()
                 manualPlaying = false
                 btnPlayPause.text = "▶"
+                stopAutonomousAudioListening()
             } else {
                 manualPlaybackAnchorMs = SystemClock.elapsedRealtime()
                 manualPlaying = true
                 btnPlayPause.text = "❚❚"
                 lyricsHandler.removeCallbacks(syncRunnable)
                 lyricsHandler.post(syncRunnable)
+                if (shouldListenToAudio()) {
+                    startAutonomousAudioListening()
+                }
             }
             scheduleOverlayAutoHide()
         }
@@ -532,6 +603,7 @@ class MainActivity : ComponentActivity() {
         controlsOverlay.post {
             when {
                 permissionBanner.visibility == View.VISIBLE -> btnGrantPermission.requestFocus()
+                micPermissionBanner.visibility == View.VISIBLE -> btnGrantMic.requestFocus()
                 btnPlayPause.visibility == View.VISIBLE -> btnPlayPause.requestFocus()
                 else -> btnSearch.requestFocus()
             }
@@ -589,9 +661,192 @@ class MainActivity : ComponentActivity() {
             enabledListeners.contains(component.flattenToShortString())
     }
 
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isSpeechRecognitionAvailable(): Boolean {
+        return try {
+            SpeechRecognizer.isRecognitionAvailable(this)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun updatePermissionBannerState() {
-        val granted = hasNotificationListenerPermission()
-        permissionBanner.visibility = if (granted) View.GONE else View.VISIBLE
+        val notifGranted = hasNotificationListenerPermission()
+        permissionBanner.visibility = if (notifGranted) View.GONE else View.VISIBLE
+
+        val showMicBanner = !hasRecordAudioPermission() && isSpeechRecognitionAvailable()
+        micPermissionBanner.visibility = if (showMicBanner) View.VISIBLE else View.GONE
+    }
+
+    private fun shouldListenToAudio(): Boolean {
+        if (!isSyncedMode || syncedLines.isEmpty()) return false
+        if (!hasRecordAudioPermission() || !isSpeechRecognitionAvailable()) return false
+        if (isManualMode) return manualPlaying
+        val state = activeController?.playbackState?.state
+        return state == null || state == PlaybackState.STATE_PLAYING
+    }
+
+    private fun startAutonomousAudioListening() {
+        if (!shouldListenToAudio()) return
+        if (isAudioListeningActive) return
+
+        lyricsHandler.removeCallbacks(restartRecognizerRunnable)
+        beginSpeechRecognitionSession()
+    }
+
+    private fun beginSpeechRecognitionSession() {
+        if (!shouldListenToAudio()) {
+            stopAutonomousAudioListening()
+            return
+        }
+
+        try {
+            if (speechRecognizer == null) {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(audioRecognitionListener)
+                }
+            }
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+
+            isAudioListeningActive = true
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            isAudioListeningActive = false
+            scheduleRecognizerRestart(RECOGNIZER_ERROR_BACKOFF_MS)
+        }
+    }
+
+    private fun stopAutonomousAudioListening() {
+        isAudioListeningActive = false
+        lyricsHandler.removeCallbacks(restartRecognizerRunnable)
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+            // Ignore teardown errors
+        }
+        speechRecognizer = null
+    }
+
+    private fun scheduleRecognizerRestart(delayMs: Long) {
+        lyricsHandler.removeCallbacks(restartRecognizerRunnable)
+        if (shouldListenToAudio()) {
+            lyricsHandler.postDelayed(restartRecognizerRunnable, delayMs)
+        }
+    }
+
+    private val audioRecognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onBeginningOfSpeech() = Unit
+        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+        override fun onEndOfSpeech() = Unit
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val phrases = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                .orEmpty()
+            handleHeardVocalPhrases(phrases)
+        }
+
+        override fun onResults(results: Bundle?) {
+            val phrases = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                .orEmpty()
+            handleHeardVocalPhrases(phrases)
+            isAudioListeningActive = false
+            scheduleRecognizerRestart(RECOGNIZER_RESTART_MS)
+        }
+
+        override fun onError(error: Int) {
+            isAudioListeningActive = false
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                stopAutonomousAudioListening()
+                updatePermissionBannerState()
+                return
+            }
+            val backoff = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> RECOGNIZER_RESTART_MS
+                else -> RECOGNIZER_ERROR_BACKOFF_MS
+            }
+            scheduleRecognizerRestart(backoff)
+        }
+    }
+
+    internal fun handleHeardVocalPhrases(phrases: List<String>) {
+        if (!isSyncedMode || syncedLines.isEmpty() || phrases.isEmpty()) return
+
+        val nowRealtime = SystemClock.elapsedRealtime()
+        if (lastAutoLockRealtimeMs > 0L && nowRealtime - lastAutoLockRealtimeMs < AUDIO_LOCK_COOLDOWN_MS) return
+
+        val currentEffectivePosMs = computeEffectivePlaybackPositionMs()
+        val matchedIndex = matchHeardLyricsToLine(
+            heardPhrases = phrases,
+            lines = syncedLines,
+            currentPosMs = currentEffectivePosMs
+        )
+        if (matchedIndex < 0) return
+
+        val rawPosMs = resolveCurrentPlaybackPositionMs()
+        applyAutonomousAlignment(matchedIndex = matchedIndex, rawPosMs = rawPosMs)
+        lastAutoLockRealtimeMs = nowRealtime.coerceAtLeast(1L)
+    }
+
+    internal fun applyAutonomousAlignment(matchedIndex: Int, rawPosMs: Long) {
+        if (matchedIndex !in syncedLines.indices) return
+        val targetLineTimeMs = syncedLines[matchedIndex].timeMs
+
+        // For rhythm-estimated web lyrics, autonomously calibrate tempo rate across two vocal anchors
+        if (isEstimatedRhythmMode && lastHeardAnchorRawMs >= 0L && lastHeardAnchorLineTimeMs >= 0L) {
+            val deltaRawMs = rawPosMs - lastHeardAnchorRawMs
+            val deltaLineMs = targetLineTimeMs - lastHeardAnchorLineTimeMs
+            if (deltaRawMs >= 4_000L && deltaLineMs >= 5_000L) {
+                val measuredRate = (deltaLineMs.toDouble() / deltaRawMs.toDouble())
+                    .coerceIn(0.75, 1.35)
+                rhythmRate = (rhythmRate * 0.4) + (measuredRate * 0.6)
+                rhythmRateOriginRawMs = rawPosMs
+            }
+        }
+
+        val scaledRawPos = scaleRawPositionMs(rawPosMs)
+        syncOffsetMs = (targetLineTimeMs - scaledRawPos).coerceIn(-120_000L, 120_000L)
+
+        lastHeardAnchorRawMs = rawPosMs
+        lastHeardAnchorLineTimeMs = targetLineTimeMs
+
+        // Immediately snap TextView to the exact heard lyric line and continue advancing in rhythm
+        lastDisplayedLineIndex = Int.MIN_VALUE
+        lyricsHandler.removeCallbacks(syncRunnable)
+        lyricsHandler.post(syncRunnable)
+    }
+
+    private fun scaleRawPositionMs(rawPosMs: Long): Long {
+        if (!isEstimatedRhythmMode || rhythmRate == 1.0) {
+            return rawPosMs
+        }
+        val delta = rawPosMs - rhythmRateOriginRawMs
+        return (rhythmRateOriginRawMs + (delta * rhythmRate).toLong()).coerceAtLeast(0L)
+    }
+
+    internal fun computeEffectivePlaybackPositionMs(): Long {
+        val rawPosMs = resolveCurrentPlaybackPositionMs()
+        return (scaleRawPositionMs(rawPosMs) + syncOffsetMs).coerceAtLeast(0L)
     }
 
     private fun startMediaSessionTracking() {
@@ -771,26 +1026,44 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        return requestLrcLibGet(trackName, artistName, albumName, durationSec, resolvedArtist)
-            ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", durationSec, resolvedArtist)
-            ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", null, resolvedArtist)
-            ?: requestLrcLibSearchByFields(resolvedTitle, resolvedArtist, durationSec)
-            ?: requestLrcLibSearch(
-                query = "$resolvedArtist $resolvedTitle".trim(),
-                expectedTrack = resolvedTitle,
-                expectedArtist = resolvedArtist,
-                expectedDurationSec = durationSec
-            )
-            ?: if (resolvedArtist.isBlank() && resolvedTitle.isNotBlank()) {
-                requestLrcLibSearch(
-                    query = resolvedTitle,
+        val lrcResult =
+            requestLrcLibGet(trackName, artistName, albumName, durationSec, resolvedArtist)
+                ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", durationSec, resolvedArtist)
+                ?: requestLrcLibGet(resolvedTitle, resolvedArtist, "", null, resolvedArtist)
+                ?: requestLrcLibSearchByFields(resolvedTitle, resolvedArtist, durationSec)
+                ?: requestLrcLibSearch(
+                    query = "$resolvedArtist $resolvedTitle".trim(),
                     expectedTrack = resolvedTitle,
-                    expectedArtist = "",
+                    expectedArtist = resolvedArtist,
                     expectedDurationSec = durationSec
                 )
-            } else {
-                null
-            }
+                ?: if (resolvedArtist.isBlank() && resolvedTitle.isNotBlank()) {
+                    requestLrcLibSearch(
+                        query = resolvedTitle,
+                        expectedTrack = resolvedTitle,
+                        expectedArtist = "",
+                        expectedDurationSec = durationSec
+                    )
+                } else {
+                    null
+                }
+
+        // If LRCLIB already returned genuine timestamped syncedLyrics, use it immediately
+        if (lrcResult != null && !lrcResult.syncedLyrics.isNullOrBlank()) {
+            return lrcResult.copy(durationSec = durationSec ?: lrcResult.durationSec)
+        }
+
+        // Fallback Web search: resolve canonical artist/title/duration & search public web lyrics
+        val webResult = searchWebLyricsFallback(
+            resolvedTitle = resolvedTitle,
+            resolvedArtist = resolvedArtist,
+            durationSec = durationSec
+        )
+        if (webResult != null && !webResult.syncedLyrics.isNullOrBlank()) {
+            return webResult
+        }
+
+        return lrcResult?.copy(durationSec = durationSec ?: lrcResult.durationSec) ?: webResult
     }
 
     private fun fetchLyricsByQuery(query: String) {
@@ -806,7 +1079,12 @@ class MainActivity : ComponentActivity() {
                     durationSec = null
                 )
             } else {
-                requestLrcLibSearch(query = query, rawQuery = query)
+                val lrc = requestLrcLibSearch(query = query, rawQuery = query)
+                if (lrc != null && !lrc.syncedLyrics.isNullOrBlank()) {
+                    lrc
+                } else {
+                    searchWebLyricsByFreeQuery(query) ?: lrc
+                }
             }
             lyricsHandler.post {
                 if (requestId != requestCounter.get()) return@post
@@ -832,26 +1110,42 @@ class MainActivity : ComponentActivity() {
             ?.let { parseLrc(it) }
             .orEmpty()
 
-        if (parsedSynced.isNotEmpty()) {
-            // 1. Synced LRC lyrics available: update TextView in real time with Handler
-            syncedLines = parsedSynced
+        val activeDurationMs = resolveTrackDurationMs(result)
+        val rhythmSyncedFromPlain = if (parsedSynced.isEmpty() && !result.plainLyrics.isNullOrBlank()) {
+            synthesizeRhythmSyncedLines(result.plainLyrics, activeDurationMs)
+        } else {
+            emptyList()
+        }
+
+        val effectiveLines = if (parsedSynced.isNotEmpty()) parsedSynced else rhythmSyncedFromPlain
+
+        if (effectiveLines.isNotEmpty()) {
+            // Real-time Handler sync (genuine LRC or autonomous audio-aligned Web/plain rhythm)
+            syncedLines = effectiveLines
             isSyncedMode = true
+            isEstimatedRhythmMode = parsedSynced.isEmpty()
+            resetAutonomousAlignmentState()
 
             lyricsTextView.textSize = 44f
             lyricsTextView.setTextColor(Color.WHITE)
             lyricsTextView.gravity = Gravity.CENTER
             lyricsScrollView.scrollTo(0, 0)
 
+            val modeBadge = if (parsedSynced.isNotEmpty()) {
+                result.sourceTag
+            } else {
+                "${result.sourceTag} • Auto-Ritmo"
+            }
             val label = listOf(result.artistName, result.trackName)
                 .filter { it.isNotBlank() }
                 .joinToString(" — ")
             if (label.isNotEmpty()) {
-                lastLoadedTrackLabel = label
-                trackStatusText.text = label
+                lastLoadedTrackLabel = "$label ($modeBadge)"
+                trackStatusText.text = lastLoadedTrackLabel
             }
 
             if (isManualMode) {
-                val firstLyricTimeMs = parsedSynced.firstOrNull { it.text.isNotBlank() }?.timeMs ?: 0L
+                val firstLyricTimeMs = effectiveLines.firstOrNull { it.text.isNotBlank() }?.timeMs ?: 0L
                 manualBasePositionMs = firstLyricTimeMs
                 manualPlaybackAnchorMs = SystemClock.elapsedRealtime()
                 manualPlaying = true
@@ -861,10 +1155,16 @@ class MainActivity : ComponentActivity() {
 
             hideControlsOverlay()
             lyricsHandler.post(syncRunnable)
+            if (shouldListenToAudio()) {
+                startAutonomousAudioListening()
+            }
         } else if (!result.plainLyrics.isNullOrBlank()) {
-            // 2. Fallback: show plainLyrics cleanly if syncedLyrics is unavailable
+            // Single-line / non-splittable plain lyrics fallback
+            stopAutonomousAudioListening()
             syncedLines = emptyList()
             isSyncedMode = false
+            isEstimatedRhythmMode = false
+            resetAutonomousAlignmentState()
             btnPlayPause.visibility = View.GONE
 
             lyricsTextView.animate().cancel()
@@ -876,15 +1176,40 @@ class MainActivity : ComponentActivity() {
             lyricsScrollView.scrollTo(0, 0)
             hideControlsOverlay()
         } else {
-            // 3. Nothing found: keep screen completely black
+            // Nothing found: keep screen completely black
             showBlackScreen()
         }
     }
 
+    private fun resetAutonomousAlignmentState() {
+        syncOffsetMs = 0L
+        rhythmRate = 1.0
+        rhythmRateOriginRawMs = 0L
+        lastHeardAnchorRawMs = -1L
+        lastHeardAnchorLineTimeMs = -1L
+        lastAutoLockRealtimeMs = 0L
+    }
+
+    private fun resolveTrackDurationMs(result: LyricsResult): Long {
+        val controllerDuration = activeController?.metadata
+            ?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        if (controllerDuration > 10_000L) {
+            return controllerDuration
+        }
+        val resultDuration = (result.durationSec ?: 0L) * 1000L
+        if (resultDuration > 10_000L) {
+            return resultDuration
+        }
+        return 0L
+    }
+
     private fun showBlackScreen() {
+        stopAutonomousAudioListening()
         lyricsHandler.removeCallbacks(syncRunnable)
         syncedLines = emptyList()
         isSyncedMode = false
+        isEstimatedRhythmMode = false
+        resetAutonomousAlignmentState()
         lastDisplayedLineIndex = Int.MIN_VALUE
         manualPlaying = false
         btnPlayPause.visibility = View.GONE
@@ -1051,6 +1376,190 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal fun searchWebLyricsFallback(
+        resolvedTitle: String,
+        resolvedArtist: String,
+        durationSec: Long?
+    ): LyricsResult? {
+        // 1. Direct Lyrics.ovh lookup when both artist and title are known
+        val directWeb = if (resolvedArtist.isNotBlank() && resolvedTitle.isNotBlank()) {
+            requestLyricsOvh(resolvedArtist, resolvedTitle, durationSec)
+        } else {
+            null
+        }
+
+        // 2. Canonical web suggestion (Deezer catalog via Lyrics.ovh suggest)
+        val suggestQuery = "$resolvedArtist $resolvedTitle".trim()
+        val canonical = if (suggestQuery.isNotBlank()) {
+            requestWebCanonicalSuggestion(
+                query = suggestQuery,
+                expectedArtist = resolvedArtist,
+                expectedTrack = resolvedTitle
+            )
+        } else {
+            null
+        }
+
+        if (canonical != null) {
+            val bestDuration = durationSec ?: canonical.durationSec
+            // Try LRCLIB again with canonical artist/title in case it unlocks true LRC timestamps
+            val canonicalLrc = requestLrcLibGet(
+                trackName = canonical.trackName,
+                artistName = canonical.artistName,
+                albumName = "",
+                durationSec = bestDuration,
+                expectedArtist = canonical.artistName
+            ) ?: requestLrcLibSearchByFields(
+                trackName = canonical.trackName,
+                artistName = canonical.artistName,
+                durationSec = bestDuration
+            )
+            if (canonicalLrc != null && !canonicalLrc.syncedLyrics.isNullOrBlank()) {
+                return canonicalLrc.copy(
+                    durationSec = bestDuration ?: canonicalLrc.durationSec,
+                    sourceTag = "Web LRC"
+                )
+            }
+
+            if (directWeb != null) {
+                return directWeb.copy(durationSec = bestDuration ?: directWeb.durationSec)
+            }
+
+            val canonicalWeb = requestLyricsOvh(
+                artistName = canonical.artistName,
+                trackName = canonical.trackName,
+                durationSec = bestDuration
+            )
+            if (canonicalWeb != null) {
+                return canonicalWeb
+            }
+        }
+
+        return directWeb
+    }
+
+    private fun searchWebLyricsByFreeQuery(query: String): LyricsResult? {
+        val canonical = requestWebCanonicalSuggestion(query = query, expectedArtist = "", expectedTrack = "")
+            ?: return null
+        val lrc = requestLrcLibGet(
+            trackName = canonical.trackName,
+            artistName = canonical.artistName,
+            albumName = "",
+            durationSec = canonical.durationSec,
+            expectedArtist = canonical.artistName
+        ) ?: requestLrcLibSearchByFields(
+            trackName = canonical.trackName,
+            artistName = canonical.artistName,
+            durationSec = canonical.durationSec
+        )
+        if (lrc != null && !lrc.syncedLyrics.isNullOrBlank()) {
+            return lrc.copy(durationSec = canonical.durationSec ?: lrc.durationSec, sourceTag = "Web LRC")
+        }
+        return requestLyricsOvh(
+            artistName = canonical.artistName,
+            trackName = canonical.trackName,
+            durationSec = canonical.durationSec
+        ) ?: lrc
+    }
+
+    private fun requestWebCanonicalSuggestion(
+        query: String,
+        expectedArtist: String,
+        expectedTrack: String
+    ): LyricsResult? {
+        val encodedQuery = urlEncodePathSegment(query)
+        val responseBody = executeHttpGet("$LYRICS_OVH_BASE_URL/suggest/$encodedQuery") ?: return null
+        return try {
+            val data = JSONObject(responseBody).optJSONArray("data") ?: return null
+            val queryTokens = significantTokens(normalizeForMatch(query))
+            var best: LyricsResult? = null
+            var bestScore = Int.MIN_VALUE
+
+            for (i in 0 until minOf(data.length(), 10)) {
+                val obj = data.optJSONObject(i) ?: continue
+                val title = firstNonBlank(obj.optString("title_short"), obj.optString("title"))
+                val artist = obj.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
+                val duration = obj.optLong("duration", 0L).takeIf { it > 0L }
+                if (title.isBlank() || artist.isBlank()) continue
+
+                if (expectedArtist.isNotBlank() && !artistMatches(expectedArtist, artist)) {
+                    continue
+                }
+
+                var score = 0
+                if (expectedArtist.isNotBlank()) {
+                    score += if (normalizeForMatch(artist) == normalizeForMatch(expectedArtist)) 60 else 35
+                }
+                if (expectedTrack.isNotBlank()) {
+                    val normCand = normalizeForMatch(title)
+                    val normExp = normalizeForMatch(expectedTrack)
+                    score += when {
+                        normCand == normExp -> 50
+                        normCand.contains(normExp) || normExp.contains(normCand) -> 25
+                        else -> -10
+                    }
+                } else if (queryTokens.isNotEmpty()) {
+                    val artistTokens = significantTokens(normalizeForMatch(artist))
+                    val trackTokens = significantTokens(normalizeForMatch(title))
+                    score += artistTokens.count { it in queryTokens } * 35
+                    score += trackTokens.count { it in queryTokens } * 20
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    best = LyricsResult(
+                        trackName = title,
+                        artistName = artist,
+                        syncedLyrics = null,
+                        plainLyrics = null,
+                        durationSec = duration,
+                        sourceTag = "Web"
+                    )
+                }
+            }
+            best
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun requestLyricsOvh(
+        artistName: String,
+        trackName: String,
+        durationSec: Long?
+    ): LyricsResult? {
+        if (artistName.isBlank() || trackName.isBlank()) return null
+        val encodedArtist = urlEncodePathSegment(artistName)
+        val encodedTrack = urlEncodePathSegment(trackName)
+        val responseBody = executeHttpGet("$LYRICS_OVH_BASE_URL/v1/$encodedArtist/$encodedTrack")
+            ?: return null
+
+        return try {
+            val rawLyrics = JSONObject(responseBody).optString("lyrics", "").trim()
+            if (rawLyrics.isBlank()) return null
+            // Clean occasional "Paroles de la chanson ... par ..." header returned by lyrics.ovh
+            val cleanedLyrics = rawLyrics
+                .replace(Regex("^Paroles de la chanson .+\\r?\\n+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (cleanedLyrics.isBlank()) return null
+
+            LyricsResult(
+                trackName = trackName,
+                artistName = artistName,
+                syncedLyrics = null,
+                plainLyrics = cleanedLyrics,
+                durationSec = durationSec,
+                sourceTag = "Web"
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun urlEncodePathSegment(value: String): String {
+        return URLEncoder.encode(value.trim(), "UTF-8").replace("+", "%20")
+    }
+
     private fun parseLyricsJsonObject(json: JSONObject): LyricsResult {
         val synced = if (json.isNull("syncedLyrics")) null else json.optString("syncedLyrics")
         val plain = if (json.isNull("plainLyrics")) null else json.optString("plainLyrics")
@@ -1114,12 +1623,16 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val LRCLIB_BASE_URL = "https://lrclib.net"
+        private const val LYRICS_OVH_BASE_URL = "https://api.lyrics.ovh"
         private const val USER_AGENT = "LiveLyricsAndroid/1.0 (https://lrclib.net)"
         private const val DEFAULT_TEST_QUERY = "Coldplay Yellow"
         private const val SYNC_INTERVAL_MS = 100L
         private const val SESSION_POLL_INTERVAL_MS = 2500L
         private const val OVERLAY_AUTO_HIDE_MS = 6000L
         private const val HTTP_TIMEOUT_MS = 8000
+        private const val RECOGNIZER_RESTART_MS = 400L
+        private const val RECOGNIZER_ERROR_BACKOFF_MS = 1400L
+        private const val AUDIO_LOCK_COOLDOWN_MS = 1500L
 
         private val LRC_TIMESTAMP_PATTERN: Pattern =
             Pattern.compile("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
@@ -1299,6 +1812,152 @@ class MainActivity : ComponentActivity() {
             }
 
             return parsed.sortedBy { it.timeMs }
+        }
+
+        internal fun synthesizeRhythmSyncedLines(
+            plainLyrics: String,
+            durationMs: Long
+        ): List<LyricLine> {
+            val sectionHeaderRegex = Regex("^\\[[^\\]]+]$")
+            val entries = mutableListOf<Pair<String, Double>>()
+            var pendingStanzaBreak = false
+
+            for (rawLine in plainLyrics.lineSequence()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty()) {
+                    if (entries.isNotEmpty()) {
+                        pendingStanzaBreak = true
+                    }
+                    continue
+                }
+                if (sectionHeaderRegex.matches(trimmed)) {
+                    if (entries.isNotEmpty()) {
+                        pendingStanzaBreak = true
+                    }
+                    continue
+                }
+
+                if (pendingStanzaBreak) {
+                    entries.add("" to 0.75) // Brief musical breath between stanzas
+                    pendingStanzaBreak = false
+                }
+
+                // Weight each line proportionally to its syllable/character length for natural vocal rhythm
+                val charCount = trimmed.length.coerceIn(10, 90)
+                val weight = 1.0 + (charCount / 28.0)
+                entries.add(trimmed to weight)
+            }
+
+            val vocalCount = entries.count { it.first.isNotEmpty() }
+            if (vocalCount < 2) return emptyList()
+
+            val effectiveDurationMs = if (durationMs > 15_000L) {
+                durationMs
+            } else {
+                (vocalCount * 3_500L).coerceIn(60_000L, 280_000L)
+            }
+
+            val introMs = (effectiveDurationMs * 0.07).toLong().coerceIn(4_000L, 16_000L)
+            val outroMs = (effectiveDurationMs * 0.06).toLong().coerceIn(4_000L, 14_000L)
+            val activeSpanMs = (effectiveDurationMs - introMs - outroMs).coerceAtLeast(10_000L)
+            val totalWeight = entries.sumOf { it.second }.coerceAtLeast(1.0)
+
+            val result = mutableListOf<LyricLine>()
+            var accumulatedWeight = 0.0
+            for ((text, weight) in entries) {
+                val timeMs = introMs + ((accumulatedWeight / totalWeight) * activeSpanMs).toLong()
+                result.add(LyricLine(timeMs = timeMs, text = text))
+                accumulatedWeight += weight
+            }
+            return result
+        }
+
+        internal fun matchHeardLyricsToLine(
+            heardPhrases: List<String>,
+            lines: List<LyricLine>,
+            currentPosMs: Long
+        ): Int {
+            if (heardPhrases.isEmpty() || lines.isEmpty()) return -1
+
+            var bestIndex = -1
+            var bestScore = -1.0
+
+            for (rawPhrase in heardPhrases) {
+                val normPhrase = normalizeForMatch(rawPhrase)
+                if (normPhrase.isBlank()) continue
+
+                val heardTokens = normPhrase.split(" ").filter { it.length >= 2 }
+                if (heardTokens.isEmpty()) continue
+                if (heardTokens.size < 2 && heardTokens[0].length < 6) continue
+
+                for (i in lines.indices) {
+                    val lineText = lines[i].text
+                    if (lineText.isBlank()) continue
+
+                    val lineTokens = normalizeForMatch(lineText)
+                        .split(" ")
+                        .filter { it.length >= 2 }
+                    if (lineTokens.isEmpty()) continue
+
+                    var lineMatchedCount = 0
+                    var longestMatchedLen = 0
+                    val matchedHeardIndices = BooleanArray(heardTokens.size)
+
+                    for (lt in lineTokens) {
+                        var foundForLineToken = false
+                        for (hIdx in heardTokens.indices) {
+                            val ht = heardTokens[hIdx]
+                            if (tokensMatchFuzzily(lt, ht)) {
+                                foundForLineToken = true
+                                matchedHeardIndices[hIdx] = true
+                                val len = minOf(lt.length, ht.length)
+                                if (len > longestMatchedLen) {
+                                    longestMatchedLen = len
+                                }
+                            }
+                        }
+                        if (foundForLineToken) {
+                            lineMatchedCount++
+                        }
+                    }
+
+                    val heardMatchedCount = matchedHeardIndices.count { it }
+                    val strongEnough = lineMatchedCount >= 2 ||
+                        (lineTokens.size <= 2 && lineMatchedCount == 1 && longestMatchedLen >= 6)
+                    if (!strongEnough) continue
+
+                    val lineCoverage = lineMatchedCount.toDouble() / lineTokens.size.toDouble()
+                    val heardCoverage = heardMatchedCount.toDouble() / heardTokens.size.toDouble()
+                    if (maxOf(lineCoverage, heardCoverage) < 0.50) continue
+
+                    val baseScore = (0.60 * lineCoverage) + (0.40 * heardCoverage)
+                    if (baseScore < 0.45) continue
+
+                    val distanceMs = kotlin.math.abs(lines[i].timeMs - currentPosMs)
+                    val proximityBonus = when {
+                        distanceMs <= 25_000L -> 0.35
+                        distanceMs <= 60_000L -> 0.15
+                        else -> 0.0
+                    }
+
+                    val totalScore = baseScore + proximityBonus
+                    if (totalScore > bestScore) {
+                        bestScore = totalScore
+                        bestIndex = i
+                    }
+                }
+            }
+
+            return bestIndex
+        }
+
+        private fun tokensMatchFuzzily(a: String, b: String): Boolean {
+            if (a == b) return true
+            val minLen = minOf(a.length, b.length)
+            val maxLen = maxOf(a.length, b.length)
+            if (minLen < 4) return false
+            if (minLen.toDouble() / maxLen.toDouble() < 0.70) return false
+            return a.startsWith(b) || b.startsWith(a) || a.contains(b) || b.contains(a)
         }
 
         internal fun findActiveLyricIndex(lines: List<LyricLine>, currentPosMs: Long): Int {
